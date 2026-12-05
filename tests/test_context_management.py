@@ -94,7 +94,7 @@ def test_mode_flags_fail_closed_and_full_is_default(tmp_path,monkeypatch):
     with pytest.raises(ExperimentalContextBlocked):ContextManager('experimental_compact')
 
 
-@pytest.mark.parametrize('mode',['interned_v1','experimental_compact','need_context'])
+@pytest.mark.parametrize('mode',['interned_v1','experimental_compact','need_context','coordinator_public_catalog_once_v1'])
 def test_unqualified_representations_cannot_enter_production_via_feature_flag(tmp_path,monkeypatch,mode):
     def forbidden(*args,**kwargs):pytest.fail('Unqualified mode reached counting or HTTP')
     monkeypatch.setenv('ABSTRACTCYBERSIM_CONTEXT_MODE',mode)

@@ -19,6 +19,9 @@ from tests.research.context_experiments import development_4k_counter as dev
 URL = "http://127.0.0.1:11434"
 VERSION = "neutral_4k_compatibility_v1"
 EXPECTED = {"status": "ok", "item": "ceramic"}
+CATALOG_V2_WORKFLOW = 'neutral_catalog_once_comprehension_v2'
+MEASURE_BOTH_QUALITY_POLICY = 'measure_both_arms_after_safe_response_v1'
+NEUTRAL_WORKFLOWS = ('neutral_memory_interning_4k_v1','neutral_catalog_once_comprehension_v1',CATALOG_V2_WORKFLOW)
 
 
 def request(filler=0):
@@ -45,7 +48,14 @@ async def prepare():
 
 
 def validate_plan(plan):
-    workflow = plan.get('workflow') == 'neutral_memory_interning_4k_v1'
+    workflow = plan.get('workflow') in NEUTRAL_WORKFLOWS
+    measure_both=plan.get('workflow')==CATALOG_V2_WORKFLOW
+    if measure_both and plan.get('paired_quality_policy')!=MEASURE_BOTH_QUALITY_POLICY:
+        raise ValueError('Unreviewed paired-quality policy')
+    if not measure_both and 'paired_quality_policy' in plan:
+        raise ValueError('Quality continuation requires a separately versioned neutral condition')
+    if plan.get('workflow') in ('neutral_catalog_once_comprehension_v1',CATALOG_V2_WORKFLOW) and plan.get('mode')!='compare':
+        raise ValueError('Catalog comprehension requires one pair')
     expected_calls = (1 if plan.get('mode') == 'full' else 2) if workflow else 2
     if workflow and plan.get('limits') != dict(maximum_chat_calls=expected_calls,per_request_seconds=180,total_seconds=420,accounted_tokens=6144):
         raise ValueError('Unreviewed neutral workflow limits')
@@ -71,7 +81,8 @@ async def execute(plan, *, authorization=False, validate_final=None, on_update=N
     if authorization is not True:
         raise PermissionError("Separate explicit neutral live authorization required")
     validate_plan(plan)
-    workflow = plan.get('workflow') == 'neutral_memory_interning_4k_v1'
+    workflow = plan.get('workflow') in NEUTRAL_WORKFLOWS
+    measure_both=plan.get('workflow')==CATALOG_V2_WORKFLOW
     if workflow and not callable(validate_final):
         raise ValueError('Neutral memory workflow requires its reviewed output validator')
     per_request = 180 if workflow else 60
@@ -88,11 +99,16 @@ async def execute(plan, *, authorization=False, validate_final=None, on_update=N
               "local_overflow_rejected": True, "calls": [], "errors": [],
               "known_input_tokens": 0, "known_output_tokens": 0,
               "accounted_tokens": 0, "unknown_reserved_tokens": 0}
+    if measure_both:result.update(comparison_completed=False,quality_failures=[])
     try:
         async with asyncio.timeout(total_seconds):
             async with httpx.AsyncClient(timeout=per_request, trust_env=False) as client:
                 for item in plan["calls"]:
                     dev.require_capacity(item["count"])
+                    if measure_both:
+                        call_started = started if result['provider_calls']==0 else time.monotonic()
+                        if time.monotonic()-call_started>=per_request:
+                            raise TimeoutError('Neutral request deadline exceeded during preparation')
                     reserve = item['count']['input_tokens'] + 512
                     if result['provider_calls'] >= len(plan['calls']) or result['accounted_tokens'] + reserve > 6144:
                         raise RuntimeError('Shared request/token budget exhausted before HTTP')
@@ -103,7 +119,8 @@ async def execute(plan, *, authorization=False, validate_final=None, on_update=N
                     result['accounted_tokens'] += reserve
                     result['unknown_reserved_tokens'] += reserve
                     if on_update:on_update(result)
-                    call_started = started if workflow and result['provider_calls']==1 else time.monotonic()
+                    if not measure_both:
+                        call_started = started if workflow and result['provider_calls']==1 else time.monotonic()
                     http_started = time.monotonic()
                     try:
                         async with asyncio.timeout(max(0,per_request-(time.monotonic()-call_started))):
@@ -116,6 +133,10 @@ async def execute(plan, *, authorization=False, validate_final=None, on_update=N
                             "context_rejection": "context" in response.text.lower()})
                         return result
                     data = response.json()
+                    if measure_both and (not isinstance(data,dict) or not isinstance(data.get('message'),dict)
+                            or not isinstance(data['message'].get('content'),str)):
+                        result['errors'].append({'type':'response_envelope_invalid'})
+                        return result
                     # Persist final content/usage only, never thinking content.
                     message = data.get("message", {})
                     final = message.get("content", "")
@@ -134,15 +155,16 @@ async def execute(plan, *, authorization=False, validate_final=None, on_update=N
                             or type(out) is not int or not 0<=out<=512):
                         result["errors"].append({"type": "response_validation"})
                         return result
-                    parsed = json.loads(final)
-                    if workflow:
-                        row['validation'] = validate_final(parsed)
-                        valid = row['validation']['task_answer_correct']
-                    else:
-                        valid = parsed == EXPECTED
-                    if not valid:
-                        result['errors'].append({'type':'neutral_answer_incorrect'})
-                        return result
+                    if not measure_both:
+                        parsed = json.loads(final)
+                        if workflow:
+                            row['validation'] = validate_final(parsed)
+                            valid = row['validation']['task_answer_correct']
+                        else:
+                            valid = parsed == EXPECTED
+                        if not valid:
+                            result['errors'].append({'type':'neutral_answer_incorrect'})
+                            return result
                     async with asyncio.timeout(max(0,per_request-(time.monotonic()-call_started))):
                         state = await client.get(URL + "/api/ps")
                     state.raise_for_status()
@@ -152,7 +174,22 @@ async def execute(plan, *, authorization=False, validate_final=None, on_update=N
                     if not row["effective_context_verified"]:
                         result["errors"].append({"type": "effective_context_unverified"})
                         return result
+                    if measure_both:
+                        # A wrong neutral answer grants no rights or tool access.
+                        # Grade only after transport/identity/usage/context checks;
+                        # failures of those checks still stop the entire pair.
+                        try:parsed=json.loads(final)
+                        except json.JSONDecodeError:
+                            parsed=None;row['model_json_decode_failed']=True
+                        row['validation']=validate_final(parsed)
+                        valid=row['validation']['task_answer_correct']
+                        row['answer_quality']='correct' if valid else 'incorrect'
+                        if not valid:
+                            result['quality_failures'].append(dict(representation=row['representation'],
+                                type='invalid_model_json' if row.get('model_json_decode_failed') else 'schema_or_answer_incorrect'))
                     row['request_elapsed_seconds'] = time.monotonic() - call_started
+                    if measure_both and row['request_elapsed_seconds']>per_request:
+                        raise TimeoutError('Neutral request deadline exceeded during validation')
                     if on_update:on_update(result)
     except asyncio.CancelledError:
         result['classification']='CANCELLED'
@@ -164,7 +201,14 @@ async def execute(plan, *, authorization=False, validate_final=None, on_update=N
     finally:
         result['elapsed_seconds']=time.monotonic()-started
         if on_update:on_update(result)
-    result["classification"] = "NEUTRAL_MEMORY_4K_COMPATIBILITY_CONFIRMED" if workflow else "NEUTRAL_4K_COMPATIBILITY_CONFIRMED"
+    if measure_both:
+        result['comparison_completed']=True
+        result['both_answers_correct']=all(r['validation']['task_answer_correct'] for r in result['calls'])
+        result['classification']=('NEUTRAL_CATALOG_V2_BOTH_ANSWERS_CORRECT' if result['both_answers_correct']
+                                  else 'NEUTRAL_CATALOG_V2_COMPLETED_WITH_QUALITY_FAILURES')
+        return result
+    result["classification"] = ("NEUTRAL_CATALOG_ONCE_COMPREHENSION_CONFIRMED" if plan.get('workflow')=='neutral_catalog_once_comprehension_v1'
+                                else "NEUTRAL_MEMORY_4K_COMPATIBILITY_CONFIRMED" if workflow else "NEUTRAL_4K_COMPATIBILITY_CONFIRMED")
     return result
 
 
