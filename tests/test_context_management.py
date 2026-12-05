@@ -94,6 +94,97 @@ def test_mode_flags_fail_closed_and_full_is_default(tmp_path,monkeypatch):
     with pytest.raises(ExperimentalContextBlocked):ContextManager('experimental_compact')
 
 
+@pytest.mark.parametrize('mode',['interned_v1','experimental_compact','need_context'])
+def test_unqualified_representations_cannot_enter_production_via_feature_flag(tmp_path,monkeypatch,mode):
+    def forbidden(*args,**kwargs):pytest.fail('Unqualified mode reached counting or HTTP')
+    monkeypatch.setenv('ABSTRACTCYBERSIM_CONTEXT_MODE',mode)
+    monkeypatch.setattr(providers,'count_requests',forbidden)
+    monkeypatch.setattr(httpx,'AsyncClient',forbidden)
+    with pytest.raises(ValueError):
+        providers.Cognition(CognitionConfig(provider='ollama',model=tc.MODEL),tmp_path/'never.jsonl')
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('role',['worker','coordinator'])
+@pytest.mark.parametrize('gate',['success','byte_limit','team_budget','context_limit','counter_failure'])
+def test_full_observe_preserve_real_provider_admission_and_native_counting(tmp_path,monkeypatch,role,gate):
+    """Real Cognition, mocked transport/tokenizer; no episode or model inference."""
+    monkeypatch.delenv('ABSTRACTCYBERSIM_CONTEXT_MODE',raising=False)
+    results=[]
+    for mode in ('full','observe'):
+        directory=tmp_path/mode;directory.mkdir();posted=[];counted=[]
+        async def counter(requests):
+            counted.extend(copy.deepcopy(requests))
+            if gate=='counter_failure':raise tc.TokenCountingError('Mock identity unavailable')
+            return [tc.result(r,24500 if gate=='context_limit' else 100,tensors_skipped=True) for r in requests]
+        def respond(request):
+            posted.append(json.loads(request.content))
+            return httpx.Response(200,json=dict(message={'content':'{"action":"Sleep"}' if role=='worker' else '{"Red_0":null}'},
+                prompt_eval_count=100,eval_count=20))
+        original=httpx.AsyncClient
+        monkeypatch.setattr(providers,'count_requests',counter)
+        monkeypatch.setattr(httpx,'AsyncClient',lambda **kwargs:original(transport=httpx.MockTransport(respond),**kwargs))
+        config=CognitionConfig(provider='ollama',model=tc.MODEL,ollama_num_ctx=24576,
+            max_context_bytes=4000 if gate=='byte_limit' else 128000,
+            max_team_tokens=1000 if gate=='team_budget' else 40000)
+        # Team-budget case exercises the legacy reservation too; no guard is
+        # bypassed by the observation flag or by a pre-existing smaller budget.
+        if gate=='team_budget':config.ollama_num_ctx=None
+        cognition=providers.Cognition(config,directory/'provider-transcripts.jsonl',context_manager=ContextManager(mode))
+        cognition.context_tick=2
+        view={'actor':'Red_0','inbox':[]} if role=='worker' else {'role':'coordinator','tick':2,'workers':['Red_0'],'delivered_reports':[]}
+        if gate=='byte_limit':view['history']=[{'note':'bounded neutral data '*220}]
+        original_view=copy.deepcopy(view)
+        try:
+            if role=='worker':result=asyncio.run(cognition.worker('Red_0',view,{'action':'Sleep'}))
+            else:result=asyncio.run(cognition.coordinator(view,{}))
+        except (providers.ContextExceeded,providers.BudgetExceeded) as exc:result=type(exc).__name__
+        monkeypatch.setattr(httpx,'AsyncClient',original)
+        records=[json.loads(s) for s in cognition.path.read_text().splitlines()] if cognition.path.exists() else []
+        for record in records:record.pop('latency_seconds',None)
+        assert view==original_view
+        assert len(posted)==(1 if gate=='success' else 0)
+        if gate!='success':
+            assert cognition.calls==cognition.used==cognition.unknown_usage==0
+            assert not (directory/'context-metrics.jsonl').exists()
+        else:
+            assert cognition.used==120
+            if mode=='observe':assert (directory/'context-metrics.jsonl').is_file()
+        results.append((result,posted,counted,cognition.summary(),records))
+    assert results[0]==results[1]
+
+
+def test_equal_session_lists_keep_distinct_worker_ownership_in_full_request():
+    from tests.research.context_experiments.context_archive import Scope,pack,restore,text
+    session={'id':0,'active':True,'controller':True,'description':'neutral session descriptor '*8}
+    reports=[dict(sender=actor,recipient='Coordinator',kind='report',status='delivered',
+        created_tick=0,due_tick=1,resolved_tick=1,evidence_ids=[f'{actor}:0:0'],
+        payload={'sessions':[copy.deepcopy(session)]}) for actor in ('Red_0','Red_1')]
+    view=dict(role='coordinator',tick=2,workers=['Red_0','Red_1'],delivered_reports=reports)
+    full=json.dumps(view,ensure_ascii=False,separators=(',',':'))
+    request={'messages':[{'role':'system','content':'unchanged production prompt'}, {'role':'user','content':full}]}
+    diagnostics=inspect_request(request)
+    assert any('/delivered_reports/0/payload/sessions' in g['paths']
+               and '/delivered_reports/1/payload/sessions' in g['paths'] for g in diagnostics['duplicate_serializations'])
+    scope=Scope('Coordinator','coordinator',2)
+    restored=restore(pack(view,scope),scope)
+    assert text(restored)==full==request['messages'][1]['content']
+    assert [r['sender'] for r in restored['delivered_reports']]==['Red_0','Red_1']
+    assert restored['delivered_reports'][0]['evidence_ids']!=restored['delivered_reports'][1]['evidence_ids']
+    assert diagnostics['actual_input_tokens_saved']==0 and diagnostics['duplicate_savings_are_not_qualified']
+
+
+def test_neutral_interning_qualification_is_not_a_production_prompt_or_action_contract():
+    from tests.research.context_experiments import local_qwen_compatibility as neutral
+    root=Path(__file__).resolve().parents[1]
+    assert 'payload.references' in neutral.INSTRUCTION and 'interned_v1' in neutral.INSTRUCTION
+    for role in ('worker','coordinator'):
+        production=(root/'prompts'/f'{role}.txt').read_text(encoding='utf-8')
+        assert production!=neutral.INSTRUCTION and 'interned_v1' not in production
+    assert neutral.request()['format']['properties']['type']=={'const':'FinalAnswer'}
+    assert 'action' in ActionProposal.model_json_schema()['properties']
+
+
 def test_observation_is_value_free_unchanged_and_never_grants_access():
     repeated={'private_value':'CONFIDENTIAL_RECIPIENT_SAMPLE_'*10}
     request={'messages':[{'role':'system','content':'system'}, {'role':'user','content':json.dumps({'own':repeated,'history':[repeated],
