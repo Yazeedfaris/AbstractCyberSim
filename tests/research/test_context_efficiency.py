@@ -11,7 +11,91 @@ from tests.research.context_experiments.context_builder_v2 import AccessDenied, 
 from tests.research.context_experiments.cost_accounting import Pricing, quote
 from tests.research.context_experiments.efficiency import (
     ledger_record, summarize, plan_context, model_scenario, compare, cohort_totals,
+    scaling_inputs, scaling_report,
 )
+
+
+def test_public_scaling_reuses_real_memory_and_qualified_medium_input_exactly():
+    from tests.research.context_experiments import local_qwen_compatibility as local
+    rows=scaling_inputs();assert len(rows)==7
+    medium=rows[1]
+    assert medium['record_ids']==['entry_v13','entry_k72','entry_f61']
+    assert medium['view']==local.fixture()[1]
+    for mode,request in zip(('full','interned_v1'),medium['requests'],strict=True):
+        assert request==local.dev.reference_request(local.request(mode))
+    assert len(rows[0]['record_ids'])==1 and len(rows[2]['record_ids'])==12
+
+
+def test_public_scaling_preserves_every_value_without_inventing_permissions_or_repetition():
+    from tests.research.context_experiments.context_archive import restore,text
+    from tests.research.context_experiments import large_neutral_benchmark as large
+    from tests.research.context_experiments import neutral_quality_benchmark as bench
+    c=large.cases(large.dataset())[0]
+    for row in scaling_inputs():
+        scope=Scope('reader_a','worker',row['tick'],'neutral-local-smoke')
+        assert text(restore(row['archive'],scope))==text(row['view'])
+        assert row['information_omitted_from_authorized_snapshot']==0
+        assert row['view'].get('native',{}).get('sessions',[])==[]
+        if row['level']==4:
+            c['tick']=row['tick'];p=bench.prepare(c)
+            assert row['view']['ledger']==p['model_full']
+            assert set(row['record_ids'])==set(p['authorized_records'])
+            assert all(r['received_tick']<=row['tick'] for r in row['source_observation_receipt'])
+    latest=scaling_inputs()[-1]
+    assert len(latest['record_ids'])==24 and latest['records_outside_snapshot_scope']==3
+    records={r['id']:r for r in latest['view']['ledger']['records']}
+    assert records['entry_f61']['condition']!=records['entry_j31']['condition']
+    assert records['entry_f61']['source']!=records['entry_j31']['source']
+    assert records['entry_f61']['stale'] and not records['entry_j31']['stale']
+
+
+def test_public_scaling_counts_complete_requests_separates_peak_aggregate_and_unknown_outputs(monkeypatch):
+    import httpx
+    def denied(*a,**k):pytest.fail('Public sizing must not make HTTP or inference calls')
+    monkeypatch.setattr(httpx,'Client',denied);monkeypatch.setattr(httpx,'AsyncClient',denied)
+    def mocked_counter(requests):
+        return [dict(tc.result(r,len(tc.render(r))),tensors_skipped=True) for r in requests]
+    report=scaling_report(mocked_counter)
+    assert report==scaling_report(mocked_counter)
+    growth=[r for r in report['rows'] if r['level']==4]
+    assert report['growth']['full_aggregate_input']==sum(r['full_input_tokens'] for r in growth)
+    assert report['growth']['full_peak_input']==max(r['full_input_tokens'] for r in growth)
+    assert report['growth']['full_aggregate_input']>report['growth']['full_peak_input']
+    assert report['growth']['actual_model_requests']==report['live_calls']==0
+    assert not report['production_changes'] and not report['reservations_are_usage']
+    assert all(r['correctness'] is r['output_tokens'] is r['latency_seconds'] is None for r in report['rows'])
+    assert any(not r['capacities']['4096']['full']['fits'] for r in report['rows'])
+    previous=set()
+    for row in growth:
+        ids=set(row['record_ids']);assert previous<=ids
+        assert set(row['new_record_ids'])==ids-previous
+        assert set(row['retained_record_ids'])==previous
+        previous=ids
+
+
+@pytest.mark.parametrize('defect',['incomplete','fingerprint'])
+def test_public_scaling_rejects_untrusted_counter_results(defect):
+    def mocked_counter(requests):
+        rows=[dict(tc.result(r,100),tensors_skipped=True) for r in requests]
+        if defect=='incomplete':return rows[:-1]
+        rows[0]['gguf_sha256']='wrong';return rows
+    with pytest.raises(tc.TokenCountingError):scaling_report(mocked_counter)
+
+
+def test_public_scaling_requires_no_private_historical_files(monkeypatch):
+    from pathlib import Path
+    original=Path.read_bytes;original_text=Path.read_text
+    def public_only(path):
+        if '.local' in path.parts:pytest.fail('Public sizing attempted a private historical read')
+        return original(path)
+    monkeypatch.setattr(Path,'read_bytes',public_only)
+    def public_text(path,*args,**kwargs):
+        if '.local' in path.parts:pytest.fail('Public sizing attempted a private historical read')
+        return original_text(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'read_text',public_text)
+    def mocked_counter(requests):
+        return [dict(tc.result(r,100),tensors_skipped=True) for r in requests]
+    assert len(scaling_report(mocked_counter)['rows'])==7
 
 
 def prices(**changes):
@@ -180,7 +264,8 @@ def test_complete_report_no_http_and_deterministic(monkeypatch, tmp_path):
     """Synthetic 85-context cohort verifies aggregation without private evidence/ABI."""
     import httpx
     from tests.research.context_experiments import efficiency as ef
-    from tests.research import test_native_token_counting as history
+    import sys
+    from types import SimpleNamespace
     source, saved = fixture()
     corpus, measurements, transcript = [], [], []
     for i in range(81):
@@ -209,9 +294,11 @@ def test_complete_report_no_http_and_deterministic(monkeypatch, tmp_path):
     measure.parent.mkdir(parents=True)
     measure.write_text(json.dumps({'rows': measurements}))
     monkeypatch.setattr(ef, 'QUALIFIED_HASH', ef.file_hash(wire_file))
-    monkeypatch.setattr(history, 'historical_corpus', lambda root: copy.deepcopy(corpus))
-    monkeypatch.setattr(history, 'HISTORY_SPEC', {'runs': [{'path': '.local/synthetic/runs/episode',
-        'kind': 'neutral', 'run_id': 'episode'}]})
+    # Avoid importing a history module that probes private artifacts at import
+    # time. This unit test supplies its complete synthetic corpus explicitly.
+    history=SimpleNamespace(historical_corpus=lambda root:copy.deepcopy(corpus),
+        HISTORY_SPEC={'runs':[{'path':'.local/synthetic/runs/episode','kind':'neutral','run_id':'episode'}]})
+    monkeypatch.setitem(sys.modules,'tests.research.test_native_token_counting',history)
     def forbidden(*a, **k):
         pytest.fail('Offline report attempted HTTP')
     monkeypatch.setattr(httpx, 'AsyncClient', forbidden)

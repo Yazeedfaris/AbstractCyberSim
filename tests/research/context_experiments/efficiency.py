@@ -19,6 +19,7 @@ from tests.research.context_experiments.context_builder_v2 import ContextBuilder
 from tests.research.context_experiments.cost_accounting import Pricing, quote, tokens
 
 VERSION = "context_efficiency_offline_v1"
+SCALING_VERSION = "neutral_lossless_scaling_v1"
 QUALIFIED_PATH = ".local/swarm-llm-pilot/97f43d26635e4f12a0c3ad2fda6cfac4/runs/3b50a7fc62294dc7817986a3aa2571a4"
 QUALIFIED_HASH = "58463847a37f9ce4ee90b40953aa09780a4de4cf55db9645f3d1e11d1e96d7d2"
 
@@ -326,23 +327,135 @@ async def build_report(root, assumptions):
             "Safety reservations affect capacity/admission only; unknown provider reservations are not billed tokens"]}
 
 
+def scaling_inputs():
+    """Public neutral records only. No history truncation, fabricated repeats or agents.
+
+    Self-observed snapshots use the real memory materializer. The growing ledger
+    uses the benchmark's existing delivery/forwarding filter, NOT self-observation
+    of somebody else's records. These are sizing inputs, not qualified decisions.
+    """
+    from types import SimpleNamespace
+    from backend.app.knowledge import PrivateMemory
+    from tests.research.context_experiments import large_neutral_benchmark as large
+    from tests.research.context_experiments import neutral_quality_benchmark as bench
+    from tests.research.context_experiments import local_qwen_compatibility as local
+    from tests.research.context_experiments.context_archive import pack, restore
+    data=large.dataset();case=large.cases(data)[0]
+    own=sorted([r for r in data['records'] if r['source']==r['recipient']==case['reader']
+                and r['observed_tick']==r['received_tick'] and r['received_tick']<=case['tick']],
+               key=lambda r:r['observed_tick'])
+    result=[]
+    def add(label,level,view,records,tick,excluded):
+        original=copy.deepcopy(view);scope=Scope(case['reader'],'worker',tick,'neutral-local-smoke')
+        archive=pack(view,scope)
+        if text(restore(archive,scope))!=text(original) or view!=original:
+            raise ValueError('Lossless preservation failed')
+        requests=[]
+        for encoding,payload in (('full',view),('interned_v1',archive)):
+            r=local.request();packet=json.loads(r['messages'][1]['content'])
+            packet.update(encoding=encoding,decision_tick=tick,payload=payload)
+            r['messages'][1]['content']=text(packet)
+            # Count only through the unchanged qualified renderer. No dispatch,
+            # no runtime context increase; capacities are assessed separately.
+            r=local.dev.reference_request(r);tc.render(r);requests.append(r)
+        result.append(dict(label=label,level=level,tick=tick,view=view,archive=archive,requests=requests,
+            record_ids=[r['id'] for r in records],records_sha256=tc.digest(records),
+            distinct_sources=sorted({r['source'] for r in records}),
+            source_observation_receipt=[{k:r[k] for k in ('id','source','observed_tick','received_tick')} for r in records],
+            records_outside_snapshot_scope=excluded,information_omitted_from_authorized_snapshot=0))
+    for label,level,notes,tick in (('small_own_note',1,[own[2]],3),
+            ('medium_own_notes',2,own[:3],3),('large_own_notes',3,own,20)):
+        memory=PrivateMemory(case['reader'],SimpleNamespace(enabled=True,observation_delay=0,stale_after=10))
+        native=dict(actor=case['reader'],sessions=[],known=dict(hostname=[],ip_address=[],subnet=[]),
+                    scan_cache={},pending_action=None,pivot_enabled=False)
+        for i,note in enumerate(notes):
+            native['known']['hostname'].append(note['subject'])
+            memory.observe(dict(tick=note['observed_tick'],evidence_id=f"{case['reader']}:{note['observed_tick']}:{i}",
+                data={note['subject']:{'Maintenance note':copy.deepcopy(note)}}),native)
+        memory.advance_clock(tick)
+        view=memory.public_view({'objective':'read neutral maintenance notes'},{'remaining_team_tokens':6144});view['tick']=tick
+        add(label,level,view,notes,tick,len(data['records'])-len(notes))
+    for tick in (3,9,15,20):
+        snapshot=copy.deepcopy(case);snapshot['tick']=tick
+        prepared=bench.prepare(snapshot);records=list(prepared['authorized_records'].values())
+        view=dict(actor=case['reader'],tick=tick,ledger=prepared['model_full'])
+        add(f'ledger_step_{tick}',4,view,records,tick,len(data['records'])-len(records))
+    return result
+
+
+def scaling_report(counter):
+    """Count complete envelopes with pinned assets; no HTTP or quality forecasts."""
+    from tests.research.context_experiments import offline_vocab
+    inputs=scaling_inputs();unique={tc.digest(r):r for item in inputs for r in item['requests']}
+    requests=list(unique.values());counts=[]
+    for start in range(0,len(requests),tc.MAX_BATCH):counts.extend(counter(requests[start:start+tc.MAX_BATCH]))
+    offline_vocab.validate(requests,counts)
+    measured={tc.digest(r):c for r,c in zip(requests,counts,strict=True)}
+    rows=[];previous=set()
+    for item in inputs:
+        full,interned=[measured[tc.digest(r)] for r in item['requests']]
+        ids=set(item['record_ids'])
+        row={k:v for k,v in item.items() if k not in ('view','archive','requests')}
+        row.update(full_input_tokens=full['input_tokens'],interned_input_tokens=interned['input_tokens'],
+            input_tokens_saved=full['input_tokens']-interned['input_tokens'],
+            full_user_bytes=len(item['requests'][0]['messages'][1]['content'].encode()),
+            interned_user_bytes=len(item['requests'][1]['messages'][1]['content'].encode()),
+            reference_count=len(item['archive']['references']),reconstructible=True,
+            request_sha256=[tc.digest(r) for r in item['requests']],
+            measurement='OFFLINE_RENDERED_INPUT_NOT_INFERENCE',output_tokens=None,latency_seconds=None,
+            correctness=None,provenance_preserved=True,
+            capacities={str(cap):{mode:dict(required_tokens=count['required_tokens'],
+                fits=count['required_tokens']<=cap) for mode,count in (('full',full),('interned_v1',interned))}
+                for cap in (4096,24576)})
+        if item['level']==4:
+            row.update(new_record_ids=sorted(ids-previous),retained_record_ids=sorted(ids & previous))
+            previous=ids
+        rows.append(row)
+    growth=[r for r in rows if r['level']==4]
+    return dict(version=SCALING_VERSION,rows=rows,live_calls=0,production_changes=False,
+        counter_identity={k:counts[0][k] for k in ('renderer','model','model_digest','gguf_sha256','dll_sha256','tokenizer')},
+        growth=dict(steps=len(growth),full_aggregate_input=sum(r['full_input_tokens'] for r in growth),
+            interned_aggregate_input=sum(r['interned_input_tokens'] for r in growth),
+            full_peak_input=max(r['full_input_tokens'] for r in growth),
+            interned_peak_input=max(r['interned_input_tokens'] for r in growth),
+            model_requests_if_one_per_snapshot=len(growth),actual_model_requests=0),
+        output_reservation=512,safety_reservation=1024,reservations_are_usage=False,
+        classification=dict(A='Identity, role, current state and constraints retained',
+            B='Only exact equal containers interned; complete path references retained',
+            C='Distinct source/time/identity records never merged',D='All snapshot history retained',
+            E='Existing authorized neutral lookup remains separate and bounded',
+            F='Unreceived, nonforwardable and foreign-recipient records remain excluded by existing preparation'),
+        limitations=['No larger-context answer quality, output usage or latency measured.',
+            'Packing may increase tokens when records are unique; no automatic router or fallback change.',
+            'Capacity checks are offline admission calculations, not new live runtime qualification.',
+            'Ledger updates retain distinct records, including conflicts and staleness; no semantic summarization.'])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--assumptions", required=True, type=Path)
+    parser.add_argument("--assumptions", type=Path)
+    parser.add_argument("--public-scaling", action="store_true", help="Offline public lossless sizing; no private corpus or inference")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     target = args.output.resolve()
     if not target.is_relative_to((tc.ROOT / ".local").resolve()) or target.exists():
         raise ValueError("Select a NEW ignored .local output; prior evidence is never overwritten")
-    assumptions = json.loads(args.assumptions.read_text(encoding="utf-8"))
-    if assumptions["version"] != VERSION or assumptions["cached_input_tokens_assumed"] != 0:
-        raise ValueError("Expected explicit v1 assumptions; corpus cache usage is unavailable")
-    report = asyncio.run(build_report(tc.ROOT, assumptions))
+    if args.public_scaling:
+        if args.assumptions:parser.error('--public-scaling does not assume output tokens or prices')
+        from tests.research.context_experiments.offline_vocab import count
+        report=scaling_report(count)
+    else:
+        if not args.assumptions:parser.error('Historical analysis requires --assumptions')
+        assumptions = json.loads(args.assumptions.read_text(encoding="utf-8"))
+        if assumptions["version"] != VERSION or assumptions["cached_input_tokens_assumed"] != 0:
+            raise ValueError("Expected explicit v1 assumptions; corpus cache usage is unavailable")
+        report = asyncio.run(build_report(tc.ROOT, assumptions))
     report["implementation_sha256"] = {name: file_hash(Path(__file__).with_name(name)) for name in ("efficiency.py", "cost_accounting.py")}
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, sort_keys=True, indent=2)
-    print(text({"output": str(target), "baseline": report["baseline_summary"], "contexts": len(report["contexts"]), "live_calls": 0}))
+    print(text({"output": str(target), "baseline": report.get("baseline_summary"),
+                "contexts": len(report.get("contexts",report.get("rows",[]))), "live_calls": 0}))
 
 
 if __name__ == "__main__":
