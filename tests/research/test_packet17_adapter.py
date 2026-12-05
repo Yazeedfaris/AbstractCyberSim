@@ -118,6 +118,7 @@ def test_dataset_drift_fails_closed_without_changing_fixture(monkeypatch,tmp_pat
     'request_cap','global_timeout','cancel','resource_failure'])
 def test_original_execution_mocked_accounting_limits_and_cleanup(monkeypatch,tmp_path,behavior):
     plan=adapter.review_plan();c=adapter.case_bundle()['cases'][0];p=bench.prepare(c)
+    plan['branch']='experiment/context-builder-v2'  # Reviewed identity is mocked; live branch gate is unchanged.
     posted=[];closed=[];counted=[];preflight=[]
     # Short deadlines and injected limits exercise unchanged loop gates without
     # waiting real minutes. Other tests exercise the actual canonical plan gate.

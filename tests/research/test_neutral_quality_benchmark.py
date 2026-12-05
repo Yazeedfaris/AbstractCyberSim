@@ -178,6 +178,9 @@ def test_paired_execution_mocked_only_bounded_and_usage_preserved(monkeypatch,tm
     import httpx
     from tests.research.context_experiments import neutral_quality_benchmark as b
     plan=b.review_plan(case_id=selected);prepared={b.prepare(c)['model_initial']['case_id']:(c,b.prepare(c)) for c in FIXTURES['cases']}
+    # Mock the approved branch identity as well as the rest of the reviewed
+    # plan. Running unit tests on a review branch must not alter the live gate.
+    plan['branch']='experiment/context-builder-v2'
     monkeypatch.setattr(b,'review_plan',lambda *_,**kw:copy.deepcopy(plan))
     monkeypatch.setattr(b.tc,'ROOT',tmp_path)
     monkeypatch.setattr(b,'runtime_preflight',lambda:dict(available_ram_gib=6,free_disk_gib=10))
@@ -245,6 +248,7 @@ def test_counting_and_arm_admission_happen_before_dispatch(monkeypatch,tmp_path)
     import httpx
     from tests.research.context_experiments import neutral_quality_benchmark as b
     plan=b.review_plan()
+    plan['branch']='experiment/context-builder-v2'
     monkeypatch.setattr(b,'review_plan',lambda *_:copy.deepcopy(plan))
     monkeypatch.setattr(b.tc,'ROOT',tmp_path)
     monkeypatch.setattr(b,'runtime_preflight',lambda:{})
@@ -258,6 +262,17 @@ def test_counting_and_arm_admission_happen_before_dispatch(monkeypatch,tmp_path)
     monkeypatch.setattr(httpx,'AsyncClient',Client)
     result=asyncio.run(b.execute_reviewed(plan,authorization=True,approved_sha256=b.digest(plan),_mocked=True))
     assert result['calls']==[] and 'budget' in result['termination_reason']
+
+
+def test_mocked_flag_does_not_bypass_live_branch_admission(monkeypatch):
+    from tests.research.context_experiments import neutral_quality_benchmark as b
+    plan=b.review_plan();plan['branch']='unapproved-review-branch'
+    monkeypatch.setattr(b,'review_plan',lambda *_:copy.deepcopy(plan))
+    def forbidden(*a,**k):pytest.fail('Wrong branch reached resources or counting')
+    monkeypatch.setattr(b,'runtime_preflight',forbidden)
+    monkeypatch.setattr(b.tc,'count_requests',forbidden)
+    with pytest.raises(ValueError,match='unexpected branch'):
+        asyncio.run(b.execute_reviewed(plan,authorization=True,approved_sha256=b.digest(plan),_mocked=True))
 
 
 def test_one_pair_selection_is_pinned_without_changing_full_suite():

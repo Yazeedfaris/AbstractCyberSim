@@ -17,6 +17,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 import httpx
+from pydantic import ValidationError
 
 from backend.app import token_counting as tc
 
@@ -27,6 +28,8 @@ from tests.research.context_experiments.museum_need_context import NeedContext
 
 VERSION = "neutral_information_quality_benchmark_v1"
 REVIEW_VERSION = "neutral_quality_interface_v3"
+EXPECTED_EXECUTION_BRANCH = 'experiment/context-builder-v2'
+ANSWER_QUALITY_CONTINUATION = False  # Opt-in only in the isolated Working adapter namespace.
 FIXTURE = Path(__file__).resolve().parents[1] / 'fixtures/neutral_information_quality_v1.json'
 LIMITS = dict(cases=8, model_requests=32, metadata_http_requests_ceiling=128, all_http_requests_ceiling=160,
               retrieval_rounds=2, per_request_seconds=180,
@@ -299,12 +302,14 @@ async def execute_reviewed(plan, *, authorization=False, approved_sha256=None, _
         raise PermissionError('Separate human authorization AND exact reviewed plan fingerprint required')
     current=(review_plan(plan['pricing_file'],case_id=plan['selected_case']) if plan.get('selected_case') is not None
              else review_plan(plan['pricing_file']))
-    if plan!=current or plan['branch']!='experiment/context-builder-v2':
+    if plan!=current or plan['branch']!=EXPECTED_EXECUTION_BRANCH:
         raise ValueError('Source/configuration drift or unexpected branch')
     limits=plan['limits']
     result={'version':REVIEW_VERSION,'classification':'INCONCLUSIVE','plan':plan,'calls':[], 'answers':[],
         'execution_mode':'mocked' if _mocked else 'local_ollama',
         'known_input_tokens':0,'known_output_tokens':0,'unknown_reserved_tokens':0,'accounted_tokens':0}
+    if ANSWER_QUALITY_CONTINUATION:
+        result.update(comparison_completed=False,quality_failures=[],execution_errors=[])
     arm_used={'full':0,'v2':0};arm_seconds={'full':0.,'v2':0.}
     folder=tc.ROOT/'.local/neutral-quality-paired'/uuid4().hex
     folder.mkdir(parents=True,exist_ok=False)
@@ -347,7 +352,8 @@ async def execute_reviewed(plan, *, authorization=False, approved_sha256=None, _
                                     row['http_seconds']=time.monotonic()-http_start
                                     response.raise_for_status();data=response.json();message=data.get('message',{})
                                     inp,out=data.get('prompt_eval_count'),data.get('eval_count')
-                                    if type(inp) is int and inp>=0 and type(out) is int and out>=0:
+                                    if (type(inp) is int and inp>=0 and type(out) is int and out>=0
+                                            and (not ANSWER_QUALITY_CONTINUATION or out<=512)):
                                         result['known_input_tokens']+=inp;result['known_output_tokens']+=out
                                         result['accounted_tokens']+=inp+out-reserve;result['unknown_reserved_tokens']-=reserve
                                         arm_used[mode]+=inp+out-reserve
@@ -362,7 +368,10 @@ async def execute_reviewed(plan, *, authorization=False, approved_sha256=None, _
                                     if not any(m.get('name')==tc.MODEL and m.get('digest')==tc.MODEL_DIGEST and m.get('context_length')==24576
                                                for m in state.json().get('models',[])):
                                         raise RuntimeError('Effective model/context unverified')
-                                    answer=json.loads(message['content'])
+                                    try:answer=json.loads(message['content'])
+                                    except json.JSONDecodeError:
+                                        if not ANSWER_QUALITY_CONTINUATION:raise
+                                        answer=None;row['answer_quality_error']='invalid_final_json'
                                 finally:
                                     row['total_request_seconds']=time.monotonic()-call_start
                                     arm_seconds[mode]+=row['total_request_seconds']
@@ -370,7 +379,10 @@ async def execute_reviewed(plan, *, authorization=False, approved_sha256=None, _
                             if isinstance(answer,dict) and answer.get('type')=='NeedContext':
                                 if mode=='full' or len(history)>=2:
                                     answer=None;break
-                                response=lookup(prepared,answer,reader=case['reader'],role=case['role'],rounds_used=len(history))
+                                try:response=lookup(prepared,answer,reader=case['reader'],role=case['role'],rounds_used=len(history))
+                                except ValidationError:
+                                    if not ANSWER_QUALITY_CONTINUATION:raise
+                                    row['answer_quality_error']='invalid_need_context';answer=None;break
                                 retrieved.append(response);history.append({'request':answer,'result':response})
                                 continue
                             break
@@ -378,10 +390,17 @@ async def execute_reviewed(plan, *, authorization=False, approved_sha256=None, _
                         scored['live_model_quality_measured']=not _mocked
                         result['answers'].append({'case_id':case['id'],'mode':mode,'final_answer':answer,
                             'response_origin':'mocked' if _mocked else 'verified_local_ollama','retrievals':history,'score':scored})
+                        if ANSWER_QUALITY_CONTINUATION and not scored['task_answer_correct']:
+                            result['quality_failures'].append(dict(case_id=case['id'],mode=mode,type='strict_answer_incorrect'))
             result['classification']='COMPLETED_DIAGNOSTIC_NOT_SCIENTIFIC_QUALIFICATION'
+            if ANSWER_QUALITY_CONTINUATION:
+                result['comparison_completed']=True
+                result['both_answers_correct']=all(a['score']['task_answer_correct'] for a in result['answers'])
     except asyncio.CancelledError:
+        if ANSWER_QUALITY_CONTINUATION:result['execution_errors'].append(dict(type='CancelledError'))
         result['termination_reason']='cancelled';raise
     except Exception as exc:
+        if ANSWER_QUALITY_CONTINUATION:result['execution_errors'].append(dict(type=type(exc).__name__))
         result['termination_reason']=type(exc).__name__+': '+str(exc)
     finally:
         result['elapsed_seconds']=time.monotonic()-started;result['wall_elapsed_seconds']=time.time()-wall
