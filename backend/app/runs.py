@@ -171,6 +171,9 @@ class Run:
                 self.meta["manual_intervention"] = True
                 self.store.event(self.id, {"type": "manual_intervention", "tick": self.meta["tick"] + 1, "overrides": overrides})
             tick = self.meta["tick"] + 1
+            # Host-side diagnostic metadata only; never added to the model view.
+            if isinstance(self.cognition, Cognition):
+                self.cognition.context_tick = tick
             self.organization.decisions = {}
             for memory in self.memory.values():
                 memory.advance_clock(tick)

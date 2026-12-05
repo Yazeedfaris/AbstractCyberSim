@@ -60,7 +60,10 @@ class Cognition:
     def before_dispatch(self, record):
         """Optional durable accounting hook; default behavior remains unchanged."""
 
-    def __init__(self, config, transcript_path):
+    def __init__(self, config, transcript_path, *, context_manager=None):
+        from backend.app.context_management import ContextManager
+        self.context_manager = context_manager if context_manager is not None else ContextManager.from_environment()
+        self.context_tick = None
         self.config = config
         self.path = transcript_path
         self.used = 0
@@ -181,6 +184,9 @@ class Cognition:
             record["latency_seconds"] = time.monotonic() - start
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if self.context_manager is not None:
+                self.context_manager.record(record, self.path.with_name('context-metrics.jsonl'),
+                    tick=self.context_tick if self.context_tick is not None else view.get('tick'))
 
     async def worker(self, actor, view, preferred):
         supplied = dict(view, suggested_action=preferred)

@@ -1,0 +1,8 @@
+{
+  "source_commit": "558d3da9ec5ce6cfa039bd0df1a1e8bc15e6f2d5",
+  "ast_sha256": {
+    "backend/app/providers.py:Cognition.__init__": "6f59df1874aaa55a4f03ca877b118bff6dc4cdd82c9a7ac47bc9381252d0ff22",
+    "backend/app/providers.py:Cognition.complete": "a1916b70ae8f6f064ba48a3ebe20fb3d87bcdc226c6b702fc0d286d73b43819e",
+    "backend/app/runs.py:Run.advance": "8f0356f6e3a9614b2af36ab21bf890bdc41614cfccb14a946cd3c1fb269a8069"
+  }
+}
