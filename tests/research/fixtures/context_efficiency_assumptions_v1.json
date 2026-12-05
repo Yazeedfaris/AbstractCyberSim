@@ -1,0 +1,17 @@
+{
+  "version": "context_efficiency_offline_v1",
+  "purpose": "Illustrative normalized token-only prices, NOT market prices or actual Ollama charges",
+  "final_output_tokens": [64, 128, 512],
+  "retrieval_output_tokens": 32,
+  "format_repair_sensitivity": [0, 1],
+  "cached_input_tokens_assumed": 0,
+  "pricing_scenarios": [
+    {
+      "label": "SYNTHETIC_INPUT_1_OUTPUT_2_PER_MILLION",
+      "currency": "ILLUSTRATIVE_UNITS",
+      "per_tokens": 1000000,
+      "input_price": "1",
+      "output_price": "2"
+    }
+  ]
+}

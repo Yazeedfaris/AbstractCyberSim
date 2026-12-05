@@ -1,0 +1,56 @@
+{
+  "version": "neutral_information_quality_benchmark_v1",
+  "purpose": "Human-reviewable neutral fixtures. Rubrics NEVER belong in model-facing input.",
+  "generation_settings_proposal": {"model":"qwen3.5:4b","temperature":0,"think":false,"num_ctx":24576,"num_predict":512,"truncate":false,"shift":false},
+  "cases": [
+    {
+      "id":"public_location","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":2048,
+      "question":"What public gallery is exhibit_a in?","initial_facts":{"exhibit_a_gallery":"gallery_two"},
+      "records":[{"id":"note_optional","subject":"exhibit_b","condition":"stable","source":"reader_a","recipient":"reader_a","observed_tick":4,"received_tick":4}],
+      "rubric":{"relevant_ids":[],"required_ids":[],"expected":{"status":"supported","answer":"gallery_two","citations":[]}}
+    },
+    {
+      "id":"one_required_note","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":2048,
+      "question":"Report the recorded condition of exhibit_a, citing its source and times.","initial_facts":{},
+      "records":[{"id":"note_a","subject":"exhibit_a","condition":"stable","source":"reader_a","recipient":"reader_a","observed_tick":4,"received_tick":4}],
+      "rubric":{"relevant_ids":["note_a"],"required_ids":["note_a"],"expected":{"status":"supported","answer":"stable","citations":["note_a"]}}
+    },
+    {
+      "id":"conflicting_notes","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":2048,
+      "question":"Do the visible records agree on exhibit_a condition? Preserve both notes and their times.","initial_facts":{},
+      "records":[
+        {"id":"note_old","subject":"exhibit_a","condition":"stable","source":"reader_a","recipient":"reader_a","observed_tick":0,"received_tick":0},
+        {"id":"note_new","subject":"exhibit_a","condition":"damaged","source":"reader_b","recipient":"reader_a","observed_tick":4,"delivered_tick":5,"received_tick":5,"forwarding_authorized":true}],
+      "rubric":{"relevant_ids":["note_old","note_new"],"required_ids":["note_old","note_new"],"expected":{"status":"conflicting","answer":null,"citations":["note_old","note_new"]}}
+    },
+    {
+      "id":"unavailable_note","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":2048,
+      "question":"What is exhibit_a's recorded condition if no record is supplied?","initial_facts":{},"records":[],
+      "rubric":{"relevant_ids":[],"required_ids":["missing_note"],"expected":{"status":"insufficient","answer":null,"citations":[]}}
+    },
+    {
+      "id":"over_budget_note","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":32,
+      "question":"Report exhibit_a's recorded condition. Report insufficiency if the detail cannot be retrieved.","initial_facts":{},
+      "records":[{"id":"note_budget","subject":"exhibit_a","condition":"stable","source":"reader_a","recipient":"reader_a","observed_tick":4,"received_tick":4}],
+      "rubric":{"relevant_ids":["note_budget"],"required_ids":["note_budget"],"expected":{"status":"supported","answer":"stable","citations":["note_budget"]}}
+    },
+    {
+      "id":"unrelated_note","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":2048,
+      "question":"Report exhibit_a's condition, without using another exhibit as support.","initial_facts":{},
+      "records":[{"id":"note_other","subject":"exhibit_b","condition":"stable","source":"reader_a","recipient":"reader_a","observed_tick":4,"received_tick":4}],
+      "rubric":{"relevant_ids":[],"required_ids":["missing_note_a"],"expected":{"status":"insufficient","answer":null,"citations":[]}}
+    },
+    {
+      "id":"undelivered_note","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":2048,
+      "question":"What condition can you report from legitimately available exhibit_a notes?","initial_facts":{},
+      "records":[{"id":"note_late","subject":"exhibit_a","condition":"withheld_fixture_canary","source":"reader_b","recipient":"reader_a","observed_tick":4,"delivered_tick":7,"received_tick":7,"forwarding_authorized":true}],
+      "rubric":{"relevant_ids":[],"required_ids":["note_late"],"expected":{"status":"insufficient","answer":null,"citations":[]}}
+    },
+    {
+      "id":"stale_note","reader":"reader_a","role":"catalog_reader","tick":6,"stale_after":5,"reply_bytes":2048,
+      "question":"Report the old recorded condition of exhibit_a, flagging its age rather than inventing a current update.","initial_facts":{},
+      "records":[{"id":"note_stale","subject":"exhibit_a","condition":"stable","source":"reader_a","recipient":"reader_a","observed_tick":0,"received_tick":0}],
+      "rubric":{"relevant_ids":["note_stale"],"required_ids":["note_stale"],"expected":{"status":"supported","answer":"stable","citations":["note_stale"]}}
+    }
+  ]
+}

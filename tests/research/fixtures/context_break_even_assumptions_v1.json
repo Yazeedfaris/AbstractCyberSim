@@ -1,0 +1,34 @@
+{
+  "version":"neutral_break_even_v1",
+  "selection_policy":{
+    "minimum_full_input_tokens":2048,
+    "minimum_multiple_of_observed_full":2,
+    "minimum_authorized_records":8,
+    "exclude_previously_live_case_ids":true,
+    "require_successful_authorized_lookup":true
+  },
+  "projection_defaults":{"final_output_tokens":109,"retrieval_output_tokens":95},
+  "final_output_sensitivity":[39,105,109,111,512],
+  "retrieval_output_sensitivity":[94,95,128,512],
+  "full_input_grid":[256,512,1024,2048,4096,8192,16384],
+  "compact_input_anchor":631,
+  "payload_input_increments":[64,256,1024],
+  "pricing_scenarios":[
+    {"label":"ILLUSTRATIVE_1_2","currency":"ILLUSTRATIVE_UNITS","per_tokens":1000000,"input_price":"1","output_price":"2"},
+    {"label":"ILLUSTRATIVE_1_1","currency":"ILLUSTRATIVE_UNITS","per_tokens":1000000,"input_price":"1","output_price":"1"},
+    {"label":"ILLUSTRATIVE_1_4","currency":"ILLUSTRATIVE_UNITS","per_tokens":1000000,"input_price":"1","output_price":"4"},
+    {"label":"ILLUSTRATIVE_CACHE_025","currency":"ILLUSTRATIVE_UNITS","per_tokens":1000000,"input_price":"1","output_price":"2","cached_input_price":"0.25"}
+  ],
+  "cache_sensitivity":[
+    {"label":"no_cache_assumed","full_cached_input":0,"v2_cached_per_request":0},
+    {"label":"fixed_256_cached_tokens_per_request_assumed","full_cached_input":256,"v2_cached_per_request":256}
+  ],
+  "notes":[
+    "All prices are supplied synthetic scenarios, never current API prices or an Ollama invoice.",
+    "39 output tokens occurred in an incomplete V3 answer; short output is not assumed quality-equivalent.",
+    "94/95 retrieval outputs and 105/109/111 final outputs are historical V3 observations, not forecasts.",
+    "128 is a stress assumption and 512 is the configured output ceiling.",
+    "The input-size/payload grid is scalar arithmetic only; no padded model inputs or new fixture cases are generated.",
+    "Candidate selection criteria are fixed before counting eight existing cases and use no answer/outcome score."
+  ]
+}
