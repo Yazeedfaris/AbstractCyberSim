@@ -1,4 +1,4 @@
-"""Opt-in request observability. No projection, retrieval or action selection."""
+"""Opt-in diagnostics; the dispatched Full request is never replaced."""
 import copy
 import hashlib
 import json
@@ -81,16 +81,24 @@ async def section_tokens(request,counter):
 
 
 class ContextManager:
-    def __init__(self, mode='full'):
+    def __init__(self, mode='full', *, shadow_counter=None, shadow_catalog_once=False):
         if mode=='experimental_compact':
             raise ExperimentalContextBlocked('experimental_compact is not qualified for cyber-agent decisions; use the isolated read-only experiments')
-        if mode not in ('full','observe'):raise ValueError('Unknown context management mode')
+        if mode not in ('full','observe','working_shadow'):raise ValueError('Unknown context management mode')
+        if type(shadow_catalog_once) is not bool or shadow_catalog_once and mode!='working_shadow':
+            raise ValueError('Catalog shadow is boolean and requires working_shadow')
         self.mode=mode
         self.last_error=None
+        self.shadow_counter=shadow_counter
+        self.shadow_catalog_once=shadow_catalog_once
 
     @classmethod
     def from_environment(cls):
         mode=os.environ.get('ABSTRACTCYBERSIM_CONTEXT_MODE','full')
+        if mode=='working_shadow':
+            catalog=os.environ.get('ABSTRACTCYBERSIM_SHADOW_CATALOG_ONCE','0')
+            if catalog not in ('0','1'):raise ValueError('Shadow catalog flag must be 0 or 1')
+            return cls(mode,shadow_catalog_once=catalog=='1')
         return None if mode=='full' else cls(mode)
 
     def record(self, record, path, *, tick=None):
@@ -101,6 +109,21 @@ class ContextManager:
                 role=record['role'],tick=tick,observation=inspect_request(record['request']),
                 usage=as_record(from_ollama(record,tick=tick)))
             with Path(path).open('a',encoding='utf-8') as f:f.write(json.dumps(item,ensure_ascii=False)+'\n')
+            if self.mode=='working_shadow':
+                # Development/source-checkout adapter only. It receives a copy
+                # at the existing post-transcript hook, never memory or truth.
+                # Default full/observe does not import or run experimental code.
+                try:
+                    from tests.research.context_experiments.working_context_shadow import capture
+                    shadow=capture(copy.deepcopy(record),tick=tick,counter=self.shadow_counter,
+                                   namespace=hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest(),
+                                   catalog_once=self.shadow_catalog_once)
+                except Exception as exc:
+                    shadow=dict(version='working_context_shadow_v1',status='BLOCKED',
+                        actor=record['actor'],role=record['role'],tick=tick,shadow_dispatched=False,
+                        token_comparison=None,blockers=['shadow_adapter_unavailable',type(exc).__name__])
+                with Path(path).with_name('working-shadow.jsonl').open('a',encoding='utf-8') as f:
+                    f.write(json.dumps(shadow,ensure_ascii=False)+'\n')
         except Exception as exc:
             self.last_error=type(exc).__name__
             try:

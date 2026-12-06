@@ -21,13 +21,23 @@ INSTRUCTION=bench.INSTRUCTION+(
     'Preserve all sources and times; do not substitute the latest record for a requested older one.')
 
 
+def latest_record_groups(records, subjects):
+    """Existing latest-observation rule; never resolves same-time conflicts.
+
+    Callers supply authorized records and public task subjects, never an oracle.
+    Returning complete copies keeps distinct IDs, sources and receipts intact.
+    """
+    latest={subject:max(r['observed_tick'] for r in records.values() if r['subject']==subject)
+            for subject in subjects if any(r['subject']==subject for r in records.values())}
+    return [copy.deepcopy(r) for r in records.values()
+            if r['subject'] in latest and r['observed_tick']==latest[r['subject']]]
+
+
 def initial(prepared):
     """Uses question text and authorized records only; never receives a rubric."""
     view=copy.deepcopy(prepared['model_initial']);records=prepared['authorized_records']
     subjects=set(re.findall(r'\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b',view['question']))
-    latest={subject:max(r['observed_tick'] for r in records.values() if r['subject']==subject)
-            for subject in subjects if any(r['subject']==subject for r in records.values())}
-    retained=[copy.deepcopy(r) for r in records.values() if r['subject'] in latest and r['observed_tick']==latest[r['subject']]]
+    retained=latest_record_groups(records, subjects)
     ids={r['id'] for r in retained}
     view['records']=retained
     view['evidence_index']=[dict(**{k:r[k] for k in ('id','subject','source','observed_tick','received_tick','stale')},
